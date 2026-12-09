@@ -1,16 +1,15 @@
 
-import json
-import os
-from datetime import date
-
 import pandas as pd
 import streamlit as st
+from datetime import date
+from supabase import create_client
 
 from workout_engine import generate_workout, EQUIPMENT_OPTIONS
 
-# --------------------------------------------------
+
+# ==================================================
 # CONFIGURACIÓN
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="PULSAR | Train Smarter",
@@ -18,30 +17,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
-DATA_DIR = "data"
-PROFILE_FILE = os.path.join(DATA_DIR, "profile.json")
-HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
-PLAN_FILE = os.path.join(DATA_DIR, "current_plan.json")
-
-os.makedirs(DATA_DIR, exist_ok=True)
-
-
-def load_json(path, default):
-    if not os.path.exists(path):
-        return default
-
-    try:
-        with open(path, "r", encoding="utf-8") as file:
-            return json.load(file)
-    except (json.JSONDecodeError, OSError):
-        return default
-
-
-def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4, ensure_ascii=False)
-
 
 DEFAULT_PROFILE = {
     "name": "",
@@ -56,67 +31,346 @@ DEFAULT_PROFILE = {
     "experience": "Menos de 1 año",
 }
 
-profile = load_json(PROFILE_FILE, DEFAULT_PROFILE.copy())
-history = load_json(HISTORY_FILE, [])
 
-if not isinstance(profile, dict):
-    profile = DEFAULT_PROFILE.copy()
+# ==================================================
+# CONEXIÓN SUPABASE
+# ==================================================
 
-if not isinstance(history, list):
-    history = []
+try:
+    SUPABASE_URL = st.secrets["SUPABASE_URL"]
+    SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
 
-for key, value in DEFAULT_PROFILE.items():
-    if key not in profile:
-        profile[key] = value
+    if "supabase_client" not in st.session_state:
+        st.session_state.supabase_client = create_client(
+            SUPABASE_URL,
+            SUPABASE_KEY,
+        )
 
-# Cargar rutina guardada
-saved_plan_data = load_json(PLAN_FILE, {})
+    supabase = st.session_state.supabase_client
 
-if not isinstance(saved_plan_data, dict):
-    saved_plan_data = {}
-
-if "plan" not in st.session_state:
-    st.session_state.plan = saved_plan_data.get("plan")
-
-if "plan_settings" not in st.session_state:
-    st.session_state.plan_settings = saved_plan_data.get("settings")
-
-if "completed_days" not in st.session_state:
-    st.session_state.completed_days = saved_plan_data.get(
-        "completed_days", []
+except Exception:
+    st.error(
+        "No se ha podido conectar con Supabase. "
+        "Comprueba los Secrets de Streamlit."
     )
-
-if not isinstance(st.session_state.completed_days, list):
-    st.session_state.completed_days = []
-
-if "last_split" not in st.session_state:
-    current_plan = st.session_state.plan
-    st.session_state.last_split = (
-        current_plan.get("split_type") if isinstance(current_plan, dict) else None
-    )
-
-if "navigation" not in st.session_state:
-    st.session_state.navigation = "Inicio"
+    st.stop()
 
 
-def go_to_generator():
-    st.session_state.navigation = "Generar rutina"
+# ==================================================
+# FUNCIONES DE BASE DE DATOS
+# ==================================================
 
+def save_user_data():
+    """Guarda exclusivamente los datos del usuario autenticado."""
 
-def save_current_plan():
-    save_json(
-        PLAN_FILE,
-        {
+    user_id = st.session_state.auth_user_id
+
+    payload = {
+        "user_id": user_id,
+        "profile": st.session_state.profile,
+        "history": st.session_state.history,
+        "current_plan": {
             "plan": st.session_state.plan,
             "settings": st.session_state.plan_settings,
             "completed_days": st.session_state.completed_days,
         },
+    }
+
+    supabase.table("user_data").upsert(
+        payload,
+        on_conflict="user_id",
+    ).execute()
+
+
+def load_user_data():
+    """Carga los datos privados del usuario autenticado."""
+
+    user_id = st.session_state.auth_user_id
+
+    response = (
+        supabase.table("user_data")
+        .select("profile, history, current_plan")
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
     )
 
+    rows = response.data or []
 
-# --------------------------------------------------
-# ESTILO PULSAR ROJO
-# --------------------------------------------------
+    if rows:
+        row = rows[0]
+
+        profile = row.get("profile") or {}
+        history = row.get("history") or []
+        current_plan = row.get("current_plan") or {}
+
+    else:
+        profile = DEFAULT_PROFILE.copy()
+        history = []
+        current_plan = {}
+
+    if not isinstance(profile, dict):
+        profile = DEFAULT_PROFILE.copy()
+
+    for key, value in DEFAULT_PROFILE.items():
+        if key not in profile:
+            profile[key] = value
+
+    if not isinstance(history, list):
+        history = []
+
+    if not isinstance(current_plan, dict):
+        current_plan = {}
+
+    plan = current_plan.get("plan")
+    settings = current_plan.get("settings")
+    completed = current_plan.get("completed_days", [])
+
+    if not isinstance(completed, list):
+        completed = []
+
+    st.session_state.profile = profile
+    st.session_state.history = history
+    st.session_state.plan = plan
+    st.session_state.plan_settings = settings
+    st.session_state.completed_days = completed
+
+    st.session_state.last_split = (
+        plan.get("split_type")
+        if isinstance(plan, dict)
+        else None
+    )
+
+    st.session_state.navigation = "Inicio"
+
+    # Crear el registro inicial si todavía no existe.
+    save_user_data()
+
+
+# ==================================================
+# AUTENTICACIÓN
+# ==================================================
+
+if "auth_user_id" not in st.session_state:
+    st.session_state.auth_user_id = None
+
+if "user_data_loaded" not in st.session_state:
+    st.session_state.user_data_loaded = False
+
+if "auth_message" not in st.session_state:
+    st.session_state.auth_message = None
+
+
+def logout():
+    try:
+        supabase.auth.sign_out()
+    except Exception:
+        pass
+
+    keys_to_clear = [
+        "auth_user_id",
+        "user_data_loaded",
+        "profile",
+        "history",
+        "plan",
+        "plan_settings",
+        "completed_days",
+        "last_split",
+        "navigation",
+    ]
+
+    for key in keys_to_clear:
+        st.session_state.pop(key, None)
+
+    st.rerun()
+
+
+def authentication_screen():
+
+    st.markdown("""
+    <div class="auth-container">
+        <div class="pulsar-logo">PULSAR</div>
+        <div class="pulsar-subtitle">
+            TRAIN SMARTER. BECOME STRONGER.
+        </div>
+        <h1>ENTRA EN TU <span style="color:#ff3535">NUEVA ERA.</span></h1>
+        <p>Tu entrenamiento. Tu evolución. Tu progreso.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    login_tab, register_tab, recovery_tab = st.tabs([
+        "Iniciar sesión",
+        "Crear cuenta",
+        "Recuperar contraseña",
+    ])
+
+    with login_tab:
+
+        st.subheader("Bienvenido de nuevo")
+
+        with st.form("login_form"):
+
+            email = st.text_input(
+                "Correo electrónico",
+                placeholder="tu@email.com",
+            )
+
+            password = st.text_input(
+                "Contraseña",
+                type="password",
+            )
+
+            submitted = st.form_submit_button(
+                "INICIAR SESIÓN",
+                use_container_width=True,
+            )
+
+            if submitted:
+
+                if not email.strip() or not password:
+                    st.error("Completa el correo y la contraseña.")
+
+                else:
+                    try:
+                        response = supabase.auth.sign_in_with_password({
+                            "email": email.strip(),
+                            "password": password,
+                        })
+
+                        if response.user:
+                            st.session_state.auth_user_id = str(
+                                response.user.id
+                            )
+                            st.session_state.user_data_loaded = False
+                            st.rerun()
+
+                    except Exception:
+                        st.error(
+                            "No se ha podido iniciar sesión. "
+                            "Comprueba tus datos y confirma tu correo "
+                            "si todavía no lo has hecho."
+                        )
+
+    with register_tab:
+
+        st.subheader("Crea tu cuenta PULSAR")
+
+        with st.form("register_form"):
+
+            email = st.text_input(
+                "Correo electrónico",
+                placeholder="tu@email.com",
+                key="register_email",
+            )
+
+            password = st.text_input(
+                "Contraseña",
+                type="password",
+                key="register_password",
+            )
+
+            confirm_password = st.text_input(
+                "Repite la contraseña",
+                type="password",
+            )
+
+            accepted = st.checkbox(
+                "He leído y acepto la política de privacidad y los términos de uso."
+            )
+
+            submitted = st.form_submit_button(
+                "CREAR MI CUENTA",
+                use_container_width=True,
+            )
+
+            if submitted:
+
+                if not email.strip() or not password:
+                    st.error("Completa todos los campos.")
+
+                elif len(password) < 8:
+                    st.error(
+                        "La contraseña debe tener al menos 8 caracteres."
+                    )
+
+                elif password != confirm_password:
+                    st.error("Las contraseñas no coinciden.")
+
+                elif not accepted:
+                    st.error("Debes aceptar los términos y la privacidad.")
+
+                else:
+                    try:
+                        response = supabase.auth.sign_up({
+                            "email": email.strip(),
+                            "password": password,
+                        })
+
+                        if response.session and response.user:
+                            st.session_state.auth_user_id = str(
+                                response.user.id
+                            )
+                            st.session_state.user_data_loaded = False
+                            st.success("¡Cuenta creada!")
+                            st.rerun()
+
+                        else:
+                            st.success(
+                                "¡Registro completado! "
+                                "Revisa tu correo y confirma tu cuenta "
+                                "antes de iniciar sesión."
+                            )
+
+                    except Exception:
+                        st.error(
+                            "No se ha podido crear la cuenta. "
+                            "Puede que el correo ya esté registrado "
+                            "o que haya algún problema con los datos."
+                        )
+
+    with recovery_tab:
+
+        st.subheader("Recupera tu contraseña")
+
+        with st.form("recovery_form"):
+
+            email = st.text_input(
+                "Correo de tu cuenta",
+                placeholder="tu@email.com",
+                key="recovery_email",
+            )
+
+            submitted = st.form_submit_button(
+                "ENVIAR ENLACE DE RECUPERACIÓN",
+                use_container_width=True,
+            )
+
+            if submitted:
+
+                if not email.strip():
+                    st.error("Escribe tu correo electrónico.")
+
+                else:
+                    try:
+                        supabase.auth.reset_password_for_email(
+                            email.strip()
+                        )
+
+                        st.success(
+                            "Si la cuenta existe, recibirás un correo "
+                            "con las instrucciones de recuperación."
+                        )
+
+                    except Exception:
+                        st.error(
+                            "No se ha podido enviar el correo. "
+                            "Inténtalo de nuevo más tarde."
+                        )
+
+
+# ==================================================
+# ESTILO PULSAR
+# ==================================================
 
 st.markdown("""
 <style>
@@ -165,6 +419,15 @@ p, label, span {
     letter-spacing: 3px;
     margin-top: -5px;
     margin-bottom: 25px;
+}
+
+.auth-container {
+    text-align: center;
+    padding: 25px 10px 15px 10px;
+}
+
+.auth-container h1 {
+    font-size: 32px;
 }
 
 .hero {
@@ -244,7 +507,8 @@ p, label, span {
     margin-top: 7px;
 }
 
-.stButton > button {
+.stButton > button,
+.stFormSubmitButton > button {
     background: linear-gradient(90deg, #a90e0e, #ed3030);
     color: white !important;
     border: none;
@@ -254,13 +518,15 @@ p, label, span {
     transition: 0.2s;
 }
 
-.stButton > button:hover {
+.stButton > button:hover,
+.stFormSubmitButton > button:hover {
     background: linear-gradient(90deg, #d51c1c, #ff4545);
     border: none;
     transform: translateY(-1px);
 }
 
-.stButton > button p {
+.stButton > button p,
+.stFormSubmitButton > button p {
     color: white !important;
 }
 
@@ -299,9 +565,9 @@ footer {
 """, unsafe_allow_html=True)
 
 
-# --------------------------------------------------
+# ==================================================
 # COMPONENTES
-# --------------------------------------------------
+# ==================================================
 
 def metric_card(label, value):
     st.markdown(
@@ -315,11 +581,56 @@ def metric_card(label, value):
     )
 
 
-# --------------------------------------------------
+def go_to_generator():
+    st.session_state.navigation = "Generar rutina"
+
+
+def save_current_plan():
+    save_user_data()
+
+
+# ==================================================
+# MOSTRAR AUTENTICACIÓN SI NO HAY SESIÓN
+# ==================================================
+
+if not st.session_state.auth_user_id:
+
+    authentication_screen()
+    st.stop()
+
+
+# ==================================================
+# CARGAR DATOS DEL USUARIO
+# ==================================================
+
+if not st.session_state.user_data_loaded:
+
+    try:
+        load_user_data()
+        st.session_state.user_data_loaded = True
+
+    except Exception:
+        st.error(
+            "No se han podido cargar tus datos. "
+            "Comprueba la conexión con Supabase y las políticas RLS."
+        )
+
+        if st.button("Cerrar sesión"):
+            logout()
+
+        st.stop()
+
+
+profile = st.session_state.profile
+history = st.session_state.history
+
+
+# ==================================================
 # SIDEBAR
-# --------------------------------------------------
+# ==================================================
 
 with st.sidebar:
+
     st.markdown(
         '<div class="pulsar-logo">PULSAR</div>',
         unsafe_allow_html=True,
@@ -329,6 +640,14 @@ with st.sidebar:
         '<div class="pulsar-subtitle">TRAIN SMARTER. BECOME STRONGER.</div>',
         unsafe_allow_html=True,
     )
+
+    st.caption("CUENTA ACTIVA")
+    st.caption(st.session_state.auth_user_id[:8] + "...")
+
+    if st.button("CERRAR SESIÓN", use_container_width=True):
+        logout()
+
+    st.divider()
 
     page = st.radio(
         "NAVEGACIÓN",
@@ -344,12 +663,12 @@ with st.sidebar:
 
     st.divider()
     st.caption("TU ENTRENAMIENTO. TU EVOLUCIÓN.")
-    st.caption("PULSAR VERSION 3.1")
+    st.caption("PULSAR VERSION 4.0")
 
 
-# --------------------------------------------------
+# ==================================================
 # INICIO
-# --------------------------------------------------
+# ==================================================
 
 if page == "Inicio":
 
@@ -390,6 +709,7 @@ if page == "Inicio":
     left, right = st.columns([1.3, 1])
 
     with left:
+
         st.markdown("### Bienvenido a PULSAR")
 
         st.write(
@@ -404,6 +724,7 @@ if page == "Inicio":
         )
 
     with right:
+
         st.markdown("""
         <div class="section-card">
             <h3>⚡ PULSAR SYSTEM</h3>
@@ -415,9 +736,9 @@ if page == "Inicio":
         """, unsafe_allow_html=True)
 
 
-# --------------------------------------------------
+# ==================================================
 # PERFIL
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Mi perfil":
 
@@ -435,7 +756,11 @@ elif page == "Mi perfil":
         col1, col2 = st.columns(2)
 
         with col1:
-            name = st.text_input("Nombre", value=profile["name"])
+
+            name = st.text_input(
+                "Nombre",
+                value=profile["name"],
+            )
 
             age = st.number_input(
                 "Edad",
@@ -460,6 +785,7 @@ elif page == "Mi perfil":
             )
 
         with col2:
+
             goals = [
                 "Hipertrofia (ganar músculo)",
                 "Fuerza",
@@ -474,7 +800,11 @@ elif page == "Mi perfil":
                 if profile["goal"] in goals else 0,
             )
 
-            levels = ["Principiante", "Intermedio", "Avanzado"]
+            levels = [
+                "Principiante",
+                "Intermedio",
+                "Avanzado",
+            ]
 
             level = st.selectbox(
                 "Nivel",
@@ -531,6 +861,7 @@ elif page == "Mi perfil":
         )
 
         if submitted:
+
             profile.update({
                 "name": name,
                 "age": age,
@@ -544,14 +875,18 @@ elif page == "Mi perfil":
                 "experience": experience,
             })
 
-            save_json(PROFILE_FILE, profile)
-            st.success("Perfil guardado correctamente.")
-            st.rerun()
+            try:
+                save_user_data()
+                st.success("Perfil guardado correctamente.")
+                st.rerun()
+
+            except Exception:
+                st.error("No se ha podido guardar tu perfil.")
 
 
-# --------------------------------------------------
+# ==================================================
 # GENERADOR AUTOMÁTICO
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Generar rutina":
 
@@ -571,6 +906,7 @@ elif page == "Generar rutina":
         col1, col2 = st.columns(2)
 
         with col1:
+
             days = st.selectbox(
                 "¿Cuántos días quieres entrenar?",
                 [1, 2, 3, 4, 5, 6],
@@ -593,7 +929,12 @@ elif page == "Generar rutina":
             )
 
         with col2:
-            levels = ["Principiante", "Intermedio", "Avanzado"]
+
+            levels = [
+                "Principiante",
+                "Intermedio",
+                "Avanzado",
+            ]
 
             level = st.selectbox(
                 "Nivel",
@@ -632,38 +973,42 @@ elif page == "Generar rutina":
         )
 
         if generate:
+
             if not equipment:
                 st.error("Selecciona al menos un tipo de material.")
+
             else:
-                plan = generate_workout(
-                    days=days,
-                    equipment=equipment,
-                    goal=goal,
-                    level=level,
-                    duration=duration,
-                    previous_split=st.session_state.last_split,
-                )
 
-                st.session_state.plan = plan
-                st.session_state.last_split = plan["split_type"]
+                try:
+                    plan = generate_workout(
+                        days=days,
+                        equipment=equipment,
+                        goal=goal,
+                        level=level,
+                        duration=duration,
+                        previous_split=st.session_state.last_split,
+                    )
 
-                st.session_state.plan_settings = {
-                    "days": days,
-                    "equipment": equipment,
-                    "goal": goal,
-                    "level": level,
-                    "duration": duration,
-                }
+                    st.session_state.plan = plan
+                    st.session_state.last_split = plan["split_type"]
 
-                # Una rutina nueva empieza sin días completados
-                st.session_state.completed_days = []
+                    st.session_state.plan_settings = {
+                        "days": days,
+                        "equipment": equipment,
+                        "goal": goal,
+                        "level": level,
+                        "duration": duration,
+                    }
 
-                save_current_plan()
-                st.rerun()
+                    st.session_state.completed_days = []
 
-    # --------------------------------------------------
-    # RESULTADOS Y DÍAS COMPLETADOS
-    # --------------------------------------------------
+                    save_current_plan()
+                    st.rerun()
+
+                except Exception as error:
+                    st.error(f"No se ha podido generar la rutina: {error}")
+
+    # RESULTADOS
 
     if st.session_state.plan:
 
@@ -714,7 +1059,9 @@ elif page == "Generar rutina":
             metric_card("Progreso", f"{int(progress * 100)}%")
 
         if completed_count == total_days and total_days > 0:
-            st.success("🏆 ¡Has completado todos los entrenamientos de esta rutina!")
+            st.success(
+                "🏆 ¡Has completado todos los entrenamientos de esta rutina!"
+            )
 
         st.divider()
 
@@ -743,6 +1090,7 @@ elif page == "Generar rutina":
             ):
 
                 if is_completed:
+
                     st.success("¡Entrenamiento completado!")
 
                     if st.button(
@@ -750,16 +1098,19 @@ elif page == "Generar rutina":
                         key=f"undo_day_{day_number}",
                         use_container_width=True,
                     ):
+
                         st.session_state.completed_days.remove(day_number)
                         save_current_plan()
                         st.rerun()
 
                 else:
+
                     if st.button(
                         f"✓ MARCAR DÍA {day_number} COMO COMPLETADO",
                         key=f"complete_day_{day_number}",
                         use_container_width=True,
                     ):
+
                         st.session_state.completed_days.append(day_number)
                         save_current_plan()
                         st.rerun()
@@ -772,7 +1123,10 @@ elif page == "Generar rutina":
                         "para esta sesión con el material seleccionado."
                     )
 
-                for index, exercise in enumerate(day["exercises"], start=1):
+                for index, exercise in enumerate(
+                    day["exercises"],
+                    start=1,
+                ):
 
                     st.markdown(
                         f"""
@@ -809,10 +1163,16 @@ elif page == "Generar rutina":
 
         st.markdown("### Recuperación")
 
-        recovery = plan.get("recovery", "Recupera adecuadamente entre sesiones.")
+        recovery = plan.get(
+            "recovery",
+            "Recupera adecuadamente entre sesiones.",
+        )
 
         if isinstance(recovery, list):
-            recovery = "Deja tiempo suficiente para recuperar cada grupo muscular."
+            recovery = (
+                "Deja tiempo suficiente para recuperar "
+                "cada grupo muscular."
+            )
 
         st.info(recovery)
 
@@ -822,9 +1182,9 @@ elif page == "Generar rutina":
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # PROGRESO
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Mi progreso":
 
@@ -857,6 +1217,7 @@ elif page == "Mi progreso":
         col1, col2 = st.columns(2)
 
         with col1:
+
             exercise_name = st.text_input(
                 "Ejercicio",
                 placeholder="Ej. Press de banca",
@@ -868,6 +1229,7 @@ elif page == "Mi progreso":
             )
 
         with col2:
+
             weight_used = st.number_input(
                 "Peso utilizado (kg)",
                 min_value=0.0,
@@ -897,7 +1259,9 @@ elif page == "Mi progreso":
 
             if not exercise_name.strip():
                 st.error("Escribe el nombre del ejercicio.")
+
             else:
+
                 history.append({
                     "exercise": exercise_name.strip(),
                     "date": training_date.isoformat(),
@@ -906,9 +1270,14 @@ elif page == "Mi progreso":
                     "notes": notes,
                 })
 
-                save_json(HISTORY_FILE, history)
-                st.success("Marca guardada.")
-                st.rerun()
+                try:
+                    save_user_data()
+                    st.success("Marca guardada.")
+                    st.rerun()
+
+                except Exception:
+                    history.pop()
+                    st.error("No se ha podido guardar la marca.")
 
     st.divider()
     st.markdown("### Historial de entrenamiento")
@@ -916,7 +1285,10 @@ elif page == "Mi progreso":
     if history:
 
         history_df = pd.DataFrame(history)
-        history_df = history_df.sort_values("date", ascending=False)
+        history_df = history_df.sort_values(
+            "date",
+            ascending=False,
+        )
 
         st.dataframe(
             history_df,
@@ -951,18 +1323,22 @@ elif page == "Mi progreso":
         )
 
         best_weight = exercise_history["weight"].max()
-        st.success(f"Tu mejor marca registrada: {best_weight} kg")
+
+        st.success(
+            f"Tu mejor marca registrada: {best_weight} kg"
+        )
 
     else:
+
         st.info(
             "Todavía no tienes marcas registradas. "
             "Registra tu primer entrenamiento para empezar."
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # PIE DE PÁGINA
-# --------------------------------------------------
+# ==================================================
 
 st.markdown(
     """
